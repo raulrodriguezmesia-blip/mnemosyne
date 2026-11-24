@@ -1,0 +1,12 @@
+name: mnemosyne-pre-build
+description: Run PBT and evidence chain verification before every build.
+steps:
+  - name: property-based-tests
+    command: python -m pytest orchestrator/tests -q
+    fail_on_error: true
+
+  - name: chain-verification
+    command: python orchestrator/src/verify.py
+    fail_on_error: true
+filePath">
+C:\Users\Administrador\Documents\GitHub\mnemosyne\.kiro\hooks\pre_build.yaml

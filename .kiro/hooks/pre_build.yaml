@@ -1,0 +1,51 @@
+# Mnemosyne — Architecture Steering
+
+## System shape
+
+```
+Mnemosyne
+|
++-- Memory Constitution Council
+|   +-- Evidence Agent
+|   +-- Skeptic Agent
+|   +-- Auditor Agent
+|   +-- Supervisor Agent
+|
++-- Evidence Ledger (hash-linked, tamper-evident)
++-- Memory Decay Engine
++-- Forensic Audit (explain / verify)
++-- Meko Adapter (memory_add, search, traces)
++-- Kiro Layer (specs, steering, hooks, Crew, MCP, PBT)
+```
+
+## Layers
+
+### 1. Constitution Council
+- Input: memory proposal (content, proposer, confidence, evidence_refs).
+- Output: verdict (APPROVE / REJECT / REVIEW) + votes + explanation.
+- Deterministic given inputs. No I/O in voting logic.
+
+### 2. Evidence Ledger
+- One row per persisted memory.
+- Columns: id, timestamp_ns, proposer_id, content_hash, evidence_refs, votes, verdict, prev_hash, entry_hash.
+- entry_hash = sha256(canonical_json(record) + prev_hash).
+- Backed by YugabyteDB/Postgres for persistence.
+
+### 3. Memory Decay
+- relevance_weight = initial_weight * decay_factor ^ (hours_since_last_access / half_life_hours).
+- Below threshold → archived.
+
+### 4. Forensic Audit
+- explain <id>: proposer, evidence, votes, verdict, chain status.
+- verify: recompute all hashes, report first broken entry.
+
+### 5. Meko Adapter
+- Wraps Meko API: memory_add, search_context, traces.
+- Only called after APPROVE verdict.
+
+## Language decision
+- Backend core: Java 21 + Spring Boot (velocity, type safety, YugabyteDB integration).
+- Orchestrator: Python + FastAPI (agent coordination, MCP).
+- Hot path: dependency-free, deterministic.
+filePath">
+C:\Users\Administrador\Documents\GitHub\mnemosyne\.kiro\steering\architecture.md
