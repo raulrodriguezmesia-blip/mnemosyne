@@ -1,17 +1,37 @@
-﻿"""Mnemosyne Backend - FastAPI + SQLite."""
-import sqlite3, hashlib, json, time
-from contextlib import contextmanager
+﻿"""Mnemosyne Backend - FastAPI + ContextStore (SQLite / Meko pluggable)."""
+from __future__ import annotations
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from typing import List, Optional
 
-DB_PATH = "mnemosyne.db"
-app = FastAPI(title="Mnemosyne", version="0.1.0")
+from context_store import (
+    ContextStore,
+    SQLiteContextStore,
+    MemoryProposal as StoreMemoryProposal,
+    EvidenceItem as StoreEvidenceItem,
+    Vote as StoreVote,
+    KnowledgeRecord,
+    DecisionTrace,
+)
+
+# ─── Configuration ──────────────────────────────────────────────────────────
+DB_PATH = os.getenv("MNEMOSYNE_DB_PATH", "mnemosyne.db")
+USE_MEKO = os.getenv("MNEMOSYNE_USE_MEKO", "false").lower() == "true"
+
+app = FastAPI(title="Mnemosyne", version="0.2.0")
+
+# ─── Pydantic Models (API layer) ────────────────────────────────────────────
 
 class EvidenceItem(BaseModel):
     type: str
     value: str
+
 
 class MemoryProposal(BaseModel):
     content: str
@@ -19,182 +39,226 @@ class MemoryProposal(BaseModel):
     confidence: float = 0.5
     evidence: List[EvidenceItem] = []
 
+
 class Vote(BaseModel):
     agent: str
     decision: str
     reason: str = ""
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, reputation REAL DEFAULT 1.0, created_at REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS memory_proposals (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, proposer TEXT NOT NULL, confidence REAL DEFAULT 0.5, status TEXT DEFAULT 'PROPOSED', created_at REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS evidence (id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id INTEGER NOT NULL, type TEXT NOT NULL, value TEXT NOT NULL, FOREIGN KEY (proposal_id) REFERENCES memory_proposals(id));
-        CREATE TABLE IF NOT EXISTS votes (id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id INTEGER NOT NULL, agent TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT DEFAULT '', created_at REAL NOT NULL, FOREIGN KEY (proposal_id) REFERENCES memory_proposals(id));
-        CREATE TABLE IF NOT EXISTS knowledge_records (id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id INTEGER NOT NULL, content TEXT NOT NULL, proposer TEXT NOT NULL, verdict TEXT NOT NULL, quorum TEXT NOT NULL, entry_hash TEXT NOT NULL, prev_hash TEXT NOT NULL, relevance_weight REAL DEFAULT 1.0, last_accessed REAL NOT NULL, created_at REAL NOT NULL, FOREIGN KEY (proposal_id) REFERENCES memory_proposals(id));
-        CREATE TABLE IF NOT EXISTS audit_chain (id INTEGER PRIMARY KEY AUTOINCREMENT, record_id INTEGER NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL, entry_hash TEXT NOT NULL, prev_hash TEXT NOT NULL, created_at REAL NOT NULL, FOREIGN KEY (record_id) REFERENCES knowledge_records(id));
-    """)
-    now = time.time()
-    for name in ["fraud-agent", "audit-agent", "support-agent", "governance-agent"]:
-        conn.execute("INSERT OR IGNORE INTO agents (name, reputation, created_at) VALUES (?,?,?)", (name, 1.0, now))
-    conn.commit()
-    conn.close()
 
-@contextmanager
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
+# ─── Store Initialization ───────────────────────────────────────────────────
 
-def compute_hash(data, prev_hash):
-    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256((canonical + prev_hash).encode()).hexdigest()
+def create_store() -> ContextStore:
+    if USE_MEKO:
+        # TODO: Implement MekoContextStore when MCP access is available
+        from context_store import MekoContextStore
+        return MekoContextStore(
+            mcp_endpoint=os.getenv("MEKO_MCP_ENDPOINT", ""),
+            datapack_id=os.getenv("MEKO_DATAPACK_ID", ""),
+            api_key=os.getenv("MEKO_API_KEY", ""),
+        )
+    return SQLiteContextStore(DB_PATH)
 
-def get_last_hash(table):
-    with get_db() as conn:
-        row = conn.execute(f"SELECT entry_hash FROM {table} ORDER BY id DESC LIMIT 1").fetchone()
-        return row["entry_hash"] if row else "0" * 64
+
+store: ContextStore = create_store()
+
 
 @app.on_event("startup")
 def startup():
-    init_db()
+    store.init()
+
+
+# ─── Health ──────────────────────────────────────────────────────────────────
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "mnemosyne"}
+    return {"status": "ok", "service": "mnemosyne", "backend": "meko" if USE_MEKO else "sqlite"}
+
+
+# ─── Proposals (Private Memory) ──────────────────────────────────────────────
 
 @app.post("/propose")
 def propose(proposal: MemoryProposal):
-    now = time.time()
-    with get_db() as conn:
-        cur = conn.execute("INSERT INTO memory_proposals (content, proposer, confidence, created_at) VALUES (?,?,?,?)", (proposal.content, proposal.proposer, proposal.confidence, now))
-        pid = cur.lastrowid
-        for ev in proposal.evidence:
-            conn.execute("INSERT INTO evidence (proposal_id, type, value) VALUES (?,?,?)", (pid, ev.type, ev.value))
-    return {"proposal_id": pid, "status": "PROPOSED"}
+    store_proposal = StoreMemoryProposal(
+        content=proposal.content,
+        proposer=proposal.proposer,
+        confidence=proposal.confidence,
+        evidence=[StoreEvidenceItem(e.type, e.value) for e in proposal.evidence],
+    )
+    proposal_id = store.add_private_memory(store_proposal)
+    return {"proposal_id": proposal_id, "status": "PROPOSED"}
 
-@app.post("/vote/{proposal_id}")
-def vote(proposal_id: int, v: Vote):
-    now = time.time()
-    with get_db() as conn:
-        prop = conn.execute("SELECT * FROM memory_proposals WHERE id=?", (proposal_id,)).fetchone()
-        if not prop:
-            raise HTTPException(404, "Proposal not found")
-        conn.execute("INSERT INTO votes (proposal_id, agent, decision, reason, created_at) VALUES (?,?,?,?,?)", (proposal_id, v.agent, v.decision, v.reason, now))
-    return {"status": "VOTED", "agent": v.agent, "decision": v.decision}
-
-@app.post("/verdict/{proposal_id}")
-def verdict(proposal_id: int):
-    with get_db() as conn:
-        prop = conn.execute("SELECT * FROM memory_proposals WHERE id=?", (proposal_id,)).fetchone()
-        if not prop:
-            raise HTTPException(404, "Proposal not found")
-        votes = conn.execute("SELECT * FROM votes WHERE proposal_id=?", (proposal_id,)).fetchall()
-        approve_count = sum(1 for v in votes if v["decision"] == "APPROVE")
-        total = len(votes)
-        if total == 0:
-            result = "REVIEW"
-        elif approve_count > total / 2:
-            result = "APPROVE"
-        else:
-            result = "REJECT"
-        conn.execute("UPDATE memory_proposals SET status=? WHERE id=?", (result, proposal_id))
-        entry_hash = ""
-        if result == "APPROVE":
-            prev_hash = get_last_hash("knowledge_records")
-            ev_list = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (proposal_id,)).fetchall()
-            data = {"proposal_id": proposal_id, "content": prop["content"], "proposer": prop["proposer"], "verdict": result, "evidence": [{"type": e["type"], "value": e["value"]} for e in ev_list], "votes": [{"agent": v["agent"], "decision": v["decision"]} for v in votes]}
-            entry_hash = compute_hash(data, prev_hash)
-            now = time.time()
-            conn.execute("INSERT INTO knowledge_records (proposal_id, content, proposer, verdict, quorum, entry_hash, prev_hash, last_accessed, created_at) VALUES (?,?,?,?,?,?,?,?,?)", (proposal_id, prop["content"], prop["proposer"], result, f"{approve_count}/{total}", entry_hash, prev_hash, now, now))
-            kr_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            audit_data = {"record_id": kr_id, "action": "PERSIST", "actor": "governance-agent", "detail": f"Memory approved with {approve_count}/{total} votes"}
-            audit_hash = compute_hash(audit_data, get_last_hash("audit_chain"))
-            conn.execute("INSERT INTO audit_chain (record_id, action, actor, detail, entry_hash, prev_hash, created_at) VALUES (?,?,?,?,?,?,?)", (kr_id, "PERSIST", "governance-agent", audit_data["detail"], audit_hash, get_last_hash("audit_chain"), now))
-        vote_list = [{"agent": v["agent"], "decision": v["decision"], "reason": v["reason"]} for v in votes]
-        return {"proposal_id": proposal_id, "verdict": result, "votes": vote_list, "quorum": f"{approve_count}/{total}", "entry_hash": entry_hash}
-
-@app.get("/explain/{record_id}")
-def explain(record_id: int):
-    with get_db() as conn:
-        kr = conn.execute("SELECT * FROM knowledge_records WHERE id=?", (record_id,)).fetchone()
-        if not kr:
-            raise HTTPException(404, "Knowledge record not found")
-        prop = conn.execute("SELECT * FROM memory_proposals WHERE id=?", (kr["proposal_id"],)).fetchone()
-        votes = conn.execute("SELECT * FROM votes WHERE proposal_id=?", (kr["proposal_id"],)).fetchall()
-        ev = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (kr["proposal_id"],)).fetchall()
-        return {"record_id": record_id, "content": kr["content"], "proposer": kr["proposer"], "verdict": kr["verdict"], "quorum": kr["quorum"], "evidence": [{"type": e["type"], "value": e["value"]} for e in ev], "votes": [{"agent": v["agent"], "decision": v["decision"], "reason": v["reason"]} for v in votes], "entry_hash": kr["entry_hash"], "prev_hash": kr["prev_hash"], "relevance_weight": kr["relevance_weight"], "created_at": kr["created_at"]}
-
-@app.get("/verify")
-def verify():
-    with get_db() as conn:
-        records = conn.execute("SELECT * FROM knowledge_records ORDER BY id").fetchall()
-        if not records:
-            return {"status": "EMPTY", "message": "No knowledge records to verify."}
-        prev_hash = "0" * 64
-        for r in records:
-            if r["prev_hash"] != prev_hash:
-                return {"status": "TAMPERING DETECTED", "broken_at": r["id"], "expected_prev": prev_hash, "found_prev": r["prev_hash"]}
-            data = {"proposal_id": r["proposal_id"], "content": r["content"], "proposer": r["proposer"], "verdict": r["verdict"], "evidence": [], "votes": []}
-            ev = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (r["proposal_id"],)).fetchall()
-            data["evidence"] = [{"type": e["type"], "value": e["value"]} for e in ev]
-            votes = conn.execute("SELECT agent, decision FROM votes WHERE proposal_id=?", (r["proposal_id"],)).fetchall()
-            data["votes"] = [{"agent": v["agent"], "decision": v["decision"]} for v in votes]
-            recomputed = compute_hash(data, r["prev_hash"])
-            if recomputed != r["entry_hash"]:
-                return {"status": "TAMPERING DETECTED", "broken_at": r["id"], "expected_hash": recomputed, "found_hash": r["entry_hash"]}
-            prev_hash = r["entry_hash"]
-        return {"status": "VERIFIED", "records_checked": len(records)}
-
-@app.get("/knowledge")
-def list_knowledge():
-    with get_db() as conn:
-        rows = conn.execute("SELECT id, content, proposer, verdict, quorum, relevance_weight, created_at FROM knowledge_records ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
 
 @app.get("/proposals")
 def list_proposals():
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM memory_proposals ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+    proposals = store.list_proposals()
+    return [
+        {
+            "content": p.content,
+            "proposer": p.proposer,
+            "confidence": p.confidence,
+            "evidence": [{"type": e.type, "value": e.value} for e in p.evidence],
+            "metadata": p.metadata,
+        }
+        for p in proposals
+    ]
 
-# --- Memory Decay ---
 
-HALF_LIFE_HOURS = 24.0
-DECAY_THRESHOLD = 0.1
+# ─── Votes ───────────────────────────────────────────────────────────────────
+
+@app.post("/vote/{proposal_id}")
+def vote(proposal_id: int, v: Vote):
+    prop = store.get_proposal(proposal_id)
+    if not prop:
+        raise HTTPException(404, "Proposal not found")
+    store_vote = StoreVote(agent=v.agent, decision=v.decision, reason=v.reason)
+    store.cast_vote(proposal_id, store_vote)
+    return {"status": "VOTED", "agent": v.agent, "decision": v.decision}
+
+
+@app.get("/proposals/{proposal_id}/votes")
+def get_votes(proposal_id: int):
+    votes = store.get_votes(proposal_id)
+    return [{"agent": v.agent, "decision": v.decision, "reason": v.reason} for v in votes]
+
+
+# ─── Verdict + Promotion ─────────────────────────────────────────────────────
+
+@app.post("/verdict/{proposal_id}")
+def verdict(proposal_id: int):
+    try:
+        record = store.finalize_verdict(proposal_id)
+        # In SQLite impl, finalize_verdict already persists to knowledge_records.
+        # For Meko, promote_to_shared would push to shared memory.
+        store.promote_to_shared(record)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+    # Build response from record
+    trace = store.create_decision_trace(proposal_id)
+    return {
+        "proposal_id": proposal_id,
+        "verdict": record.verdict,
+        "votes": [{"agent": v.agent, "decision": v.decision, "reason": v.reason} for v in trace.votes],
+        "quorum": record.quorum,
+        "entry_hash": record.entry_hash,
+    }
+
+
+# ─── Explain / Verify ────────────────────────────────────────────────────────
+
+@app.get("/explain/{record_id}")
+def explain(record_id: int):
+    record = store.get_record(record_id)
+    if not record:
+        raise HTTPException(404, "Knowledge record not found")
+    trace = store.create_decision_trace(record.proposal_id)
+    return {
+        "record_id": record_id,
+        "content": record.content,
+        "proposer": record.proposer,
+        "verdict": record.verdict,
+        "quorum": record.quorum,
+        "evidence": [{"type": e.type, "value": e.value} for e in trace.evidence],
+        "votes": [{"agent": v.agent, "decision": v.decision, "reason": v.reason} for v in trace.votes],
+        "entry_hash": record.entry_hash,
+        "prev_hash": record.prev_hash,
+        "relevance_weight": record.relevance_weight,
+        "created_at": record.created_at,
+    }
+
+
+@app.get("/verify")
+def verify():
+    return store.verify_chain()
+
+
+# ─── Shared Memory (Post-Governance) ─────────────────────────────────────────
+
+@app.get("/knowledge")
+def list_knowledge():
+    records = store.list_shared()
+    return [
+        {
+            "id": r.id,
+            "content": r.content,
+            "proposer": r.proposer,
+            "verdict": r.verdict,
+            "quorum": r.quorum,
+            "relevance_weight": r.relevance_weight,
+            "created_at": r.created_at,
+        }
+        for r in records
+    ]
+
+
+@app.get("/knowledge/{record_id}")
+def get_knowledge(record_id: int):
+    record = store.get_record(record_id)
+    if not record:
+        raise HTTPException(404, "Record not found")
+    return {
+        "id": record.id,
+        "content": record.content,
+        "proposer": record.proposer,
+        "verdict": record.verdict,
+        "quorum": record.quorum,
+        "relevance_weight": record.relevance_weight,
+        "last_accessed": record.last_accessed,
+        "created_at": record.created_at,
+    }
+
+
+@app.post("/knowledge/search")
+def search_knowledge(query: str, limit: int = 10):
+    records = store.search_shared(query, limit)
+    return [
+        {
+            "id": r.id,
+            "content": r.content,
+            "proposer": r.proposer,
+            "verdict": r.verdict,
+            "quorum": r.quorum,
+            "relevance_weight": r.relevance_weight,
+            "created_at": r.created_at,
+        }
+        for r in records
+    ]
+
+
+# ─── Memory Decay ────────────────────────────────────────────────────────────
 
 @app.post("/decay")
-def apply_decay():
-    now = time.time()
-    with get_db() as conn:
-        records = conn.execute("SELECT id, relevance_weight, last_accessed FROM knowledge_records").fetchall()
-        updated = 0
-        archived = 0
-        for r in records:
-            hours_since = (now - r["last_accessed"]) / 3600.0
-            new_weight = r["relevance_weight"] * (0.5 ** (hours_since / HALF_LIFE_HOURS))
-            if new_weight < DECAY_THRESHOLD:
-                new_weight = 0.0
-                archived += 1
-            conn.execute("UPDATE knowledge_records SET relevance_weight=? WHERE id=?", (new_weight, r["id"]))
-            updated += 1
-        return {"updated": updated, "archived": archived, "threshold": DECAY_THRESHOLD}
+def apply_decay(half_life_hours: float = 24.0, threshold: float = 0.1):
+    return store.apply_decay(half_life_hours, threshold)
+
 
 @app.post("/access/{record_id}")
 def access_record(record_id: int):
-    now = time.time()
-    with get_db() as conn:
-        conn.execute("UPDATE knowledge_records SET last_accessed=?, relevance_weight=MIN(relevance_weight+0.1, 1.0) WHERE id=?", (now, record_id))
-        r = conn.execute("SELECT relevance_weight FROM knowledge_records WHERE id=?", (record_id,)).fetchone()
-        if not r:
-            raise HTTPException(404, "Record not found")
-        return {"record_id": record_id, "relevance_weight": r["relevance_weight"]}
+    try:
+        weight = store.access_record(record_id)
+        return {"record_id": record_id, "relevance_weight": weight}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
 
-# --- Simple Demo UI ---
+
+# ─── Artifacts ────────────────────────────────────────────────────────────────
+
+@app.post("/artifacts/{record_id}")
+def create_artifact(record_id: int, artifact_type: str, payload: dict):
+    artifact_id = store.store_artifact(record_id, artifact_type, payload)
+    return {"artifact_id": artifact_id, "record_id": record_id, "artifact_type": artifact_type}
+
+
+@app.get("/artifacts/{artifact_id}")
+def get_artifact(artifact_id: int):
+    artifact = store.get_artifact(artifact_id)
+    if not artifact:
+        raise HTTPException(404, "Artifact not found")
+    return artifact
+
+
+# ─── Demo UI (unchanged HTML) ────────────────────────────────────────────────
 
 DEMO_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -263,9 +327,10 @@ textarea{resize:vertical;min-height:48px}
   <div class="sub">Governed Knowledge Infrastructure for Agent Societies</div>
   <div class="flow">
     <span>Propose</span><span class="arrow">→</span>
-    <span>Constitutional Council</span><span class="arrow">→</span>
-    <span>Forensic Audit</span><span class="arrow">→</span>
-    <span>Memory Decay</span>
+    <span>Evidence Agent</span><span class="arrow">→</span>
+    <span>Skeptic Agent</span><span class="arrow">→</span>
+    <span>Decision</span><span class="arrow">→</span>
+    <span>Shared Memory</span>
   </div>
 </div>
 
@@ -276,23 +341,24 @@ textarea{resize:vertical;min-height:48px}
       <h2>📝 Knowledge Proposal</h2>
       <div class="desc">Submit a knowledge claim with supporting evidence.</div>
       <label>Content</label>
-      <textarea id="content" rows="2">Account X is fraudulent.</textarea>
+      <textarea id="content" rows="2">User 123 is fraudulent.</textarea>
       <div class="row2">
         <div><label>Proposer Agent</label><input id="proposer" value="fraud-agent"></div>
-        <div><label>Confidence (0–1)</label><input id="confidence" value="0.9"></div>
+        <div><label>Confidence (0–1)</label><input id="confidence" value="0.9" type="number" step="0.1" min="0" max="1"></div>
       </div>
       <label>Evidence (JSON array)</label>
-      <textarea id="evidence" rows="3">[{"type":"chargeback","value":"confirmed"},{"type":"linked_device","value":"detected"},{"type":"suspicious_ip","value":"high score"}]</textarea>
+      <textarea id="evidence" rows="3">[{"type":"chargeback","value":"confirmed"},{"type":"linked_device","value":"detected"}]</textarea>
       <button class="btn" onclick="propose()">📝 Submit Proposal</button>
       <div id="proposal-result" class="result"></div>
     </div>
 
     <div class="card">
-      <h2>🏛️ Constitutional Council</h2>
-      <div class="desc">Multi-agent consensus before knowledge becomes truth.</div>
+      <h2>🏛️ Governance Council</h2>
+      <div class="desc">Multi-agent review before knowledge becomes shared memory.</div>
       <label>Proposal ID</label>
       <input id="pid" placeholder="Auto-filled after proposal">
-      <button class="btn" onclick="vote()">⚖️ Run Council & Vote</button>
+      <button class="btn" onclick="runCouncil()">⚖️ Run Evidence + Skeptic Review</button>
+      <button class="btn success" onclick="decide()">✅ Final Decision</button>
       <div id="vote-result" class="result"></div>
     </div>
 
@@ -318,87 +384,134 @@ textarea{resize:vertical;min-height:48px}
     </div>
 
     <div class="card">
-      <h2>📊 Knowledge Registry</h2>
-      <div class="desc">Currently governed knowledge records.</div>
-      <button class="btn ghost" onclick="listKnowledge()">📊 List Knowledge</button>
-      <div id="knowledge-result" class="result"></div>
+      <h2>🧠 Shared Memory</h2>
+      <div class="desc">Search approved knowledge available to all agents.</div>
+      <label>Search Query</label>
+      <input id="search-query" placeholder="e.g., fraud, chargeback">
+      <button class="btn ghost" onclick="search()">🔎 Search</button>
+      <div id="search-result" class="result"></div>
     </div>
 
   </div>
-</div>
-
-<div class="footer">
-  Mnemosyne v0.1 &nbsp;·&nbsp; <a href="https://github.com/raulrodriguezmesia-blip/mnemosyne">GitHub</a> &nbsp;·&nbsp; ContextCon 2026
+  <div class="footer">Mnemosyne v0.2.0 — <a href="https://mekodata.ai">Meko Context Engine</a></div>
 </div>
 
 <script>
-async function api(m,p,b){const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):null});return r.json()}
-async function propose(){
-  const e=JSON.parse(document.getElementById('evidence').value);
-  const d=await api('POST','/propose',{content:document.getElementById('content').value,proposer:document.getElementById('proposer').value,confidence:parseFloat(document.getElementById('confidence').value),evidence:e});
-  document.getElementById('proposal-result').innerHTML='<div class="result">Proposal <strong>#'+d.proposal_id+'</strong> created — <span class="badge review">'+d.status+'</span></div>';
-  document.getElementById('pid').value=d.proposal_id;
+let lastProposalId = null;
+
+async function propose() {
+  const content = document.getElementById('content').value;
+  const proposer = document.getElementById('proposer').value;
+  const confidence = parseFloat(document.getElementById('confidence').value);
+  let evidence = [];
+  try { evidence = JSON.parse(document.getElementById('evidence').value); } catch {}
+  const res = await fetch('/propose', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({content, proposer, confidence, evidence})});
+  const data = await res.json();
+  lastProposalId = data.proposal_id;
+  document.getElementById('pid').value = data.proposal_id;
+  document.getElementById('proposal-result').innerHTML = '<span class="badge approve">PROPOSED</span> ID: ' + data.proposal_id;
 }
-async function vote(){
-  const pid=document.getElementById('pid').value;
-  const votes=[{agent:'fraud-agent',decision:'APPROVE',reason:'Fraud signals found'},{agent:'audit-agent',decision:'APPROVE',reason:'Evidence complete'},{agent:'support-agent',decision:'REJECT',reason:'No customer evidence'}];
-  for(const v of votes) await api('POST','/vote/'+pid,v);
-  const d=await api('POST','/verdict/'+pid);
-  const cls=d.verdict==='APPROVE'?'approve':d.verdict==='REJECT'?'reject':'review';
-  const icon=d.verdict==='APPROVE'?'✅':d.verdict==='REJECT'?'❌':'⏸';
-  let h='<div class="verdict '+cls+'">'+icon+' '+d.verdict+'</div>';
-  h+='<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Consensus: '+d.quorum+' · Quorum threshold: &gt;50%</div>';
-  d.votes.forEach(v=>{
-    const vc=v.decision==='APPROVE'?'approve':'reject';
-    const vi=v.decision==='APPROVE'?'✅':'❌';
-    h+='<div class="vote-row"><span class="icon">'+vi+'</span><span class="agent">'+v.agent+'</span><span class="decision '+vc+'">'+v.decision+'</span><span class="reason">'+v.reason+'</span></div>';
+
+async function runCouncil() {
+  const pid = document.getElementById('pid').value;
+  if (!pid) return alert('Create a proposal first');
+  const res = await fetch('/council/' + pid, {method: 'POST'});
+  const data = await res.json();
+  let html = '<div class="verdict ' + (data.decision === 'APPROVE' ? 'approve' : data.decision === 'REJECT' ? 'reject' : 'review') + '">' + data.decision + '</div>';
+  data.votes.forEach(v => {
+    html += '<div class="vote-row"><span class="icon">' + (v.decision === 'APPROVE' ? '✅' : '❌') + '</span><span class="agent">' + v.agent + '</span><span class="decision ' + v.decision.toLowerCase() + '">' + v.decision + '</span><span class="reason">' + v.reason + '</span></div>';
   });
-  if(d.entry_hash) h+='<div class="hash">🔗 '+d.entry_hash+'</div>';
-  document.getElementById('vote-result').innerHTML=h;
+  document.getElementById('vote-result').innerHTML = html;
 }
-async function explain(){
-  const rid=document.getElementById('rid').value;
-  const d=await api('GET','/explain/'+rid);
-  const cls=d.verdict==='APPROVE'?'approve':'reject';
-  const icon=d.verdict==='APPROVE'?'✅':'❌';
-  let h='<div class="verdict '+cls+'">'+icon+' '+d.verdict+' <span class="badge '+cls+'">'+d.quorum+' quorum</span></div>';
-  h+='<div class="meta-grid">';
-  h+='<span class="k">Content</span><span class="v">'+d.content+'</span>';
-  h+='<span class="k">Proposer</span><span class="v">'+d.proposer+'</span>';
-  h+='<span class="k">Evidence</span><span class="v">'+d.evidence.map(e=>e.type+': '+e.value).join('<br>')+'</span>';
-  h+='</div>';
-  h+='<div style="margin-top:10px">';
-  d.votes.forEach(v=>{const vc=v.decision==='APPROVE'?'approve':'reject';const vi=v.decision==='APPROVE'?'✅':'❌';h+='<div class="vote-row"><span class="icon">'+vi+'</span><span class="agent">'+v.agent+'</span><span class="decision '+vc+'">'+v.decision+'</span></div>';});
-  h+='</div>';
-  h+='<div class="hash">🔗 '+d.entry_hash+'</div>';
-  document.getElementById('audit-result').innerHTML=h;
+
+async function decide() {
+  const pid = document.getElementById('pid').value;
+  if (!pid) return alert('Create a proposal first');
+  const res = await fetch('/verdict/' + pid, {method: 'POST'});
+  const data = await res.json();
+  let html = '<div class="verdict ' + (data.verdict === 'APPROVE' ? 'approve' : data.verdict === 'REJECT' ? 'reject' : 'review') + '">' + data.verdict + '</div>';
+  html += '<div class="hash">Entry Hash: ' + (data.entry_hash || 'N/A') + '</div>';
+  document.getElementById('vote-result').innerHTML += html;
 }
-async function verify(){
-  const d=await api('GET','/verify');
-  const cls=d.status==='VERIFIED'?'approve':d.status==='TAMPERING DETECTED'?'reject':'review';
-  const icon=d.status==='VERIFIED'?'✅':d.status==='TAMPERING DETECTED'?'🚨':'📋';
-  document.getElementById('audit-result').innerHTML='<div class="verdict '+cls+'">'+icon+' '+d.status+'</div><div style="font-size:12px;color:var(--muted)">Records verified: '+(d.records_checked||0)+'</div>';
+
+async function explain() {
+  const rid = document.getElementById('rid').value;
+  if (!rid) return alert('Enter record ID');
+  const res = await fetch('/explain/' + rid);
+  const data = await res.json();
+  let html = '<div class="verdict ' + (data.verdict === 'APPROVE' ? 'approve' : data.verdict === 'REJECT' ? 'reject' : 'review') + '">' + data.verdict + '</div>';
+  html += '<div class="meta-grid"><span class="k">Proposer:</span><span class="v">' + data.proposer + '</span><span class="k">Quorum:</span><span class="v">' + data.quorum + '</span><span class="k">Hash:</span><span class="v">' + data.entry_hash + '</span></div>';
+  html += '<div style="margin-top:12px"><strong>Evidence:</strong>';
+  data.evidence.forEach(e => { html += '<div class="vote-row"><span class="agent">' + e.type + '</span><span class="reason">' + e.value + '</span></div>'; });
+  html += '</div>';
+  document.getElementById('audit-result').innerHTML = html;
 }
-async function decay(){
-  const d=await api('POST','/decay');
-  document.getElementById('decay-result').innerHTML='<div class="result"><strong>'+d.updated+'</strong> memories updated · <strong>'+d.archived+'</strong> archived · threshold: '+d.threshold+'</div>';
+
+async function verify() {
+  const res = await fetch('/verify');
+  const data = await res.json();
+  document.getElementById('audit-result').innerHTML = '<div class="verdict ' + (data.status === 'VERIFIED' ? 'approve' : 'reject') + '">' + data.status + '</div>' + JSON.stringify(data, null, 2);
 }
-async function listKnowledge(){
-  const d=await api('GET','/knowledge');
-  if(!d.length){document.getElementById('knowledge-result').innerHTML='<div style="color:var(--dim);font-size:12px">No knowledge records yet. Propose and approve one first.</div>';return;}
-  let h='';
-  d.forEach(r=>{const cls=r.verdict==='APPROVE'?'approve':'reject';h+='<div style="padding:10px 12px;background:var(--card2);border-radius:10px;margin:6px 0;font-size:12px"><span class="badge '+cls+'">'+r.verdict+'</span> &nbsp;<strong>'+r.content+'</strong><br><span style="color:var(--dim)">by '+r.proposer+' · weight: '+r.relevance_weight+'</span></div>';});
-  document.getElementById('knowledge-result').innerHTML=h;
+
+async function decay() {
+  const res = await fetch('/decay', {method: 'POST'});
+  const data = await res.json();
+  document.getElementById('decay-result').innerHTML = 'Updated: ' + data.updated + ', Archived: ' + data.archived;
+}
+
+async function search() {
+  const q = document.getElementById('search-query').value;
+  if (!q) return alert('Enter search query');
+  const res = await fetch('/knowledge/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: q, limit: 10})});
+  const data = await res.json();
+  let html = 'Found ' + data.length + ' records:';
+  data.forEach(r => {
+    html += '<div class="vote-row"><span class="agent">' + r.content.substring(0, 50) + '...</span><span class="decision ' + r.verdict.toLowerCase() + '">' + r.verdict + '</span></div>';
+  });
+  document.getElementById('search-result').innerHTML = html;
 }
 </script>
 </body></html>"""
 
+
 @app.get("/", response_class=HTMLResponse)
-def demo_ui():
-    return HTMLResponse(content=DEMO_HTML)
+def demo():
+    return DEMO_HTML
+
+
+# ─── Council Endpoint (Minimal Governance Flow) ──────────────────────────────
+
+@app.post("/council/{proposal_id}")
+async def run_council(proposal_id: int):
+    """Run Evidence Agent + Skeptic Agent review. Returns votes for UI."""
+    from agents import evidence_agent, skeptic_agent
+
+    proposal = store.get_proposal(proposal_id)
+    if not proposal:
+        raise HTTPException(404, "Proposal not found")
+
+    proposal_dict = {
+        "content": proposal.content,
+        "proposer": proposal.proposer,
+        "confidence": proposal.confidence,
+        "evidence": [{"type": e.type, "value": e.value} for e in proposal.evidence],
+    }
+
+    evidence_vote = await evidence_agent(proposal_dict)
+    skeptic_vote = await skeptic_agent(proposal_dict)
+
+    for v in [evidence_vote, skeptic_vote]:
+        store.cast_vote(proposal_id, StoreVote(agent=v["agent"], decision=v["decision"], reason=v["reason"]))
+
+    return {
+        "proposal_id": proposal_id,
+        "decision": "PENDING",
+        "votes": [evidence_vote, skeptic_vote],
+    }
+
+
+# ─── Main ────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
-
-

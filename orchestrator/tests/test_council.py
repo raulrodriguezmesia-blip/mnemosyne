@@ -1,27 +1,55 @@
 ﻿import sys, os, asyncio
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from agents import fraud_agent, audit_agent, support_agent
+from agents import evidence_agent, skeptic_agent, decision_agent
 
-def test_fraud_approves():
-    r = asyncio.run(fraud_agent({"evidence": [{"type": "chargeback"}, {"type": "suspicious_ip"}], "confidence": 0.9}))
+
+def test_evidence_agent_approves_when_evidence_present():
+    proposal = {"content": "Account X is fraudulent.", "evidence": [{"type": "chargeback", "value": "confirmed"}]}
+    r = asyncio.run(evidence_agent(proposal))
+    assert r["decision"] == "APPROVE"
+    assert "1 evidence" in r["reason"]
+
+
+def test_evidence_agent_rejects_when_no_evidence():
+    proposal = {"content": "Account X is fraudulent.", "evidence": []}
+    r = asyncio.run(evidence_agent(proposal))
+    assert r["decision"] == "REJECT"
+    assert "No supporting evidence" in r["reason"]
+
+
+def test_skeptic_agent_approves_when_no_contradiction():
+    proposal = {"content": "Chargeback pattern detected.", "evidence": [{"type": "chargeback", "value": "confirmed"}]}
+    r = asyncio.run(skeptic_agent(proposal))
     assert r["decision"] == "APPROVE"
 
-def test_fraud_rejects():
-    r = asyncio.run(fraud_agent({"evidence": [], "confidence": 0.3}))
+
+def test_skeptic_agent_rejects_on_contradiction():
+    proposal = {"content": "Account is fraudulent and not fraudulent.", "evidence": []}
+    r = asyncio.run(skeptic_agent(proposal))
     assert r["decision"] == "REJECT"
+    assert "Contradiction" in r["reason"]
 
-def test_audit_approves():
-    r = asyncio.run(audit_agent({"evidence": [{"type": "a"}, {"type": "b"}], "confidence": 0.8}))
-    assert r["decision"] == "APPROVE"
 
-def test_audit_rejects():
-    r = asyncio.run(audit_agent({"evidence": [], "confidence": 0.3}))
-    assert r["decision"] == "REJECT"
+def test_decision_agent_approves_on_majority():
+    votes = [
+        {"agent": "evidence-agent", "decision": "APPROVE", "reason": "ok"},
+        {"agent": "skeptic-agent", "decision": "APPROVE", "reason": "ok"},
+        {"agent": "governance-agent", "decision": "REJECT", "reason": "ok"},
+    ]
+    r = asyncio.run(decision_agent(votes))
+    assert r == "APPROVE"
 
-def test_support_rejects():
-    r = asyncio.run(support_agent({"evidence": [{"type": "chargeback"}], "confidence": 0.9}))
-    assert r["decision"] == "REJECT"
 
-def test_support_approves():
-    r = asyncio.run(support_agent({"evidence": [{"type": "customer_report"}], "confidence": 0.9}))
-    assert r["decision"] == "APPROVE"
+def test_decision_agent_rejects_on_majority():
+    votes = [
+        {"agent": "evidence-agent", "decision": "REJECT", "reason": "ok"},
+        {"agent": "skeptic-agent", "decision": "REJECT", "reason": "ok"},
+        {"agent": "governance-agent", "decision": "APPROVE", "reason": "ok"},
+    ]
+    r = asyncio.run(decision_agent(votes))
+    assert r == "REJECT"
+
+
+def test_decision_agent_review_when_no_votes():
+    r = asyncio.run(decision_agent([]))
+    assert r == "REVIEW"

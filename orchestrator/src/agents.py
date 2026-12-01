@@ -1,85 +1,100 @@
-﻿"""Mnemosyne — Multi-Agent Constitution Council."""
-import httpx
-import asyncio
+﻿"""Mnemosyne — Minimal Governance Agents.
 
-BASE = "http://localhost:8000"
+Four-role flow:
+  1. Proposer (external / via /propose) — submits a memory claim
+  2. Evidence Agent — verifies that supporting evidence exists
+  3. Skeptic Agent — searches for contradictions / insufficient signals
+  4. Decision Agent (server-side /verdict) — majority vote → APPROVE/REJECT
+
+Agents return votes only; they never write to storage directly.
+All persistence goes through ContextStore.
+"""
+from __future__ import annotations
+from typing import Dict, Any, List
 
 
-async def fraud_agent(proposal: dict) -> dict:
+# ─── Evidence Agent ──────────────────────────────────────────────────────────
+
+async def evidence_agent(proposal: Dict[str, Any]) -> Dict[str, str]:
+    """Verifies that the proposal carries supporting evidence items.
+
+    - If evidence is empty → REJECT (no support)
+    - If evidence count >= 1 → APPROVE (evidence present)
+    """
     evidence = proposal.get("evidence", [])
-    types = [e["type"] for e in evidence]
-    fraud_signals = {"chargeback", "linked_device", "suspicious_ip", "account_linkage"}
-    found = fraud_signals & set(types)
-    if len(found) >= 2:
-        return {"agent": "fraud-agent", "decision": "APPROVE",
-                "reason": f"Fraud signals found: {', '.join(found)}"}
-    return {"agent": "fraud-agent", "decision": "REJECT",
-            "reason": "Insufficient fraud signals"}
+    if not evidence:
+        return {
+            "agent": "evidence-agent",
+            "decision": "REJECT",
+            "reason": "No supporting evidence provided",
+        }
+    return {
+        "agent": "evidence-agent",
+        "decision": "APPROVE",
+        "reason": f"{len(evidence)} evidence item(s) present",
+    }
 
 
-async def audit_agent(proposal: dict) -> dict:
+# ─── Skeptic Agent ───────────────────────────────────────────────────────────
+
+CONTRADICTION_SIGNALS = [
+    "is fraudulent",
+    "is not fraudulent",
+    "approved",
+    "denied",
+    "confirmed",
+    "unconfirmed",
+]
+
+
+async def skeptic_agent(proposal: Dict[str, Any]) -> Dict[str, str]:
+    """Searches for internal contradictions or weak signals.
+
+    Looks for opposing claims in content and evidence values.
+    Returns REJECT if contradiction detected, APPROVE otherwise.
+    """
+    content = proposal.get("content", "").lower()
     evidence = proposal.get("evidence", [])
-    if len(evidence) >= 2 and proposal.get("confidence", 0) >= 0.5:
-        return {"agent": "audit-agent", "decision": "APPROVE",
-                "reason": f"Evidence complete ({len(evidence)} items, confidence {proposal['confidence']})"}
-    return {"agent": "audit-agent", "decision": "REJECT",
-            "reason": "Evidence incomplete or low confidence"}
+    evidence_text = " ".join(str(e.get("value", "")) for e in evidence).lower()
+
+    # Simple contradiction detection: opposing polarity terms in content
+    has_fraud = "fraudulent" in content or "fraud" in content
+    has_not_fraud = "not fraudulent" in content or "no fraud" in content
+    has_confirmed = "confirmed" in content or "confirmed" in evidence_text
+    has_unconfirmed = "unconfirmed" in content or "unconfirmed" in evidence_text
+
+    if has_fraud and has_not_fraud:
+        return {
+            "agent": "skeptic-agent",
+            "decision": "REJECT",
+            "reason": "Contradiction: content asserts both fraudulent and not fraudulent",
+        }
+    if has_confirmed and has_unconfirmed:
+        return {
+            "agent": "skeptic-agent",
+            "decision": "REJECT",
+            "reason": "Contradiction: evidence mixes confirmed and unconfirmed signals",
+        }
+
+    return {
+        "agent": "skeptic-agent",
+        "decision": "APPROVE",
+        "reason": "No contradictions detected",
+    }
 
 
-async def support_agent(proposal: dict) -> dict:
-    evidence = proposal.get("evidence", [])
-    types = [e["type"] for e in evidence]
-    if "customer_report" in types or "support_ticket" in types:
-        return {"agent": "support-agent", "decision": "APPROVE",
-                "reason": "Customer-facing evidence present"}
-    return {"agent": "support-agent", "decision": "REJECT",
-            "reason": "No customer-facing evidence"}
+# ─── Decision Agent (server-side helper) ─────────────────────────────────────
 
+async def decision_agent(votes: List[Dict[str, str]]) -> str:
+    """Majority decision from collected votes.
 
-async def run_council(proposal: dict) -> list:
-    results = await asyncio.gather(
-        fraud_agent(proposal),
-        audit_agent(proposal),
-        support_agent(proposal),
-    )
-    return list(results)
-
-
-async def propose_and_vote(content: str, proposer: str, confidence: float, evidence: list):
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(f"{BASE}/propose", json={
-            "content": content, "proposer": proposer,
-            "confidence": confidence, "evidence": evidence
-        })
-        pid = resp.json()["proposal_id"]
-        print(f"Proposed #{pid}: {content}")
-
-        proposal = {"content": content, "proposer": proposer,
-                    "confidence": confidence, "evidence": evidence}
-        votes = await run_council(proposal)
-
-        for v in votes:
-            await client.post(f"{BASE}/vote/{pid}", json=v)
-            print(f"  {v['agent']}: {v['decision']} - {v['reason']}")
-
-        resp = await client.post(f"{BASE}/verdict/{pid}")
-        verdict = resp.json()
-        print(f"  Quorum: {verdict['quorum']} -> {verdict['verdict']}")
-        if verdict["entry_hash"]:
-            print(f"  Entry hash: {verdict['entry_hash'][:16]}...")
-        return verdict
-
-
-if __name__ == "__main__":
-    print("=== Scene 1: Memory Poisoning (no evidence) ===")
-    asyncio.run(propose_and_vote(
-        "Account X is fraudulent.", "compromised-agent", 0.3, []
-    ))
-
-    print("\n=== Scene 2: Governed Knowledge (with evidence) ===")
-    asyncio.run(propose_and_vote(
-        "Account X is fraudulent.", "fraud-agent", 0.9,
-        [{"type": "chargeback", "value": "confirmed"},
-         {"type": "linked_device", "value": "detected"},
-         {"type": "suspicious_ip", "value": "high reputation score"}]
-    ))
+    - No votes → REVIEW
+    - Majority APPROVE → APPROVE
+    - Otherwise → REJECT
+    """
+    if not votes:
+        return "REVIEW"
+    approve_count = sum(1 for v in votes if v.get("decision") == "APPROVE")
+    if approve_count > len(votes) / 2:
+        return "APPROVE"
+    return "REJECT"
