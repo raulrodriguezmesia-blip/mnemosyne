@@ -1,16 +1,21 @@
-"""Context Store Abstraction — Mnemosyne governance layer over memory backends.
+"""Mnemosyne ContextStore Abstraction - SQLite / Meko pluggable.
 
-Separates governance logic from storage. Swap SQLite → Meko without changing agents.
+Governance logic depends only on ContextStore. Shared memory (post-APPROVE)
+is separated from private proposals and REJECT/REVIEW decisions.
 """
 from __future__ import annotations
 import json
 import sqlite3
 import time
 import hashlib
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 from typing import Protocol, List, Optional, Any, Dict
 from pathlib import Path
+
+VALID_DECISIONS = {"APPROVE", "REJECT"}
+TERMINAL_STATUSES = {"APPROVE", "REJECT", "REVIEW"}
 
 
 # ─── Data Models ────────────────────────────────────────────────────────────
@@ -28,10 +33,12 @@ class MemoryProposal:
     confidence: float = 0.5
     evidence: List[EvidenceItem] = None
     metadata: Dict[str, Any] = None
+    status: str = "PROPOSED"
 
     def __post_init__(self):
         self.evidence = self.evidence or []
         self.metadata = self.metadata or {}
+        self.status = self.status or "PROPOSED"
 
 
 @dataclass
@@ -87,36 +94,28 @@ class DecisionTrace:
 class ContextStore(Protocol):
     """Abstraction over private → shared memory promotion pipeline."""
 
-    # Initialization
     def init(self) -> None: ...
 
-    # Private memory (pre-governance)
     def add_private_memory(self, proposal: MemoryProposal) -> int: ...
     def get_proposal(self, proposal_id: int) -> Optional[MemoryProposal]: ...
     def list_proposals(self) -> List[MemoryProposal]: ...
 
-    # Governance
     def cast_vote(self, proposal_id: int, vote: Vote) -> None: ...
     def get_votes(self, proposal_id: int) -> List[Vote]: ...
 
-    # Decision + promotion
     def finalize_verdict(self, proposal_id: int) -> KnowledgeRecord: ...
     def promote_to_shared(self, record: KnowledgeRecord) -> int: ...
 
-    # Shared memory (post-governance)
     def search_shared(self, query: str, limit: int = 10) -> List[KnowledgeRecord]: ...
     def get_record(self, record_id: int) -> Optional[KnowledgeRecord]: ...
     def list_shared(self) -> List[KnowledgeRecord]: ...
 
-    # Artifacts & traces
     def store_artifact(self, record_id: int, artifact_type: str, payload: Dict) -> int: ...
     def get_artifact(self, artifact_id: int) -> Optional[Dict]: ...
     def create_decision_trace(self, proposal_id: int) -> DecisionTrace: ...
 
-    # Verification
     def verify_chain(self) -> Dict[str, Any]: ...
 
-    # Lifecycle
     def apply_decay(self, half_life_hours: float = 24.0, threshold: float = 0.1) -> Dict[str, int]: ...
     def access_record(self, record_id: int) -> float: ...
 
@@ -124,9 +123,12 @@ class ContextStore(Protocol):
 # ─── Hashing utilities ──────────────────────────────────────────────────────
 
 def compute_hash(data: Dict[str, Any], prev_hash: str) -> str:
-    """Canonical SHA-256 for chain integrity."""
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256((canonical + prev_hash).encode()).hexdigest()
+
+
+def escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 # ─── SQLite Implementation (Development / Temporal) ────────────────────────
@@ -135,11 +137,6 @@ DEFAULT_DB = "mnemosyne.db"
 
 
 class SQLiteContextStore:
-    """SQLite-backed ContextStore for local development.
-
-    Mirrors current schema but exposes the clean ContextStore interface.
-    """
-
     def __init__(self, db_path: str = DEFAULT_DB):
         self.db_path = db_path
 
@@ -239,39 +236,26 @@ class SQLiteContextStore:
         with self._conn() as conn:
             cur = conn.execute(
                 "INSERT INTO memory_proposals (content, proposer, confidence, status, metadata, created_at) VALUES (?,?,?,?,?,?)",
-                (
-                    proposal.content,
-                    proposal.proposer,
-                    proposal.confidence,
-                    "PROPOSED",
-                    json.dumps(proposal.metadata),
-                    now,
-                ),
+                (proposal.content, proposal.proposer, proposal.confidence, "PROPOSED", json.dumps(proposal.metadata), now),
             )
             pid = cur.lastrowid
             for ev in proposal.evidence:
-                conn.execute(
-                    "INSERT INTO evidence (proposal_id, type, value) VALUES (?,?,?)",
-                    (pid, ev.type, ev.value),
-                )
+                conn.execute("INSERT INTO evidence (proposal_id, type, value) VALUES (?,?,?)", (pid, ev.type, ev.value))
         return pid
 
     def get_proposal(self, proposal_id: int) -> Optional[MemoryProposal]:
         with self._conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM memory_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM memory_proposals WHERE id=?", (proposal_id,)).fetchone()
             if not row:
                 return None
-            ev_rows = conn.execute(
-                "SELECT type, value FROM evidence WHERE proposal_id=?", (proposal_id,)
-            ).fetchall()
+            ev_rows = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (proposal_id,)).fetchall()
             return MemoryProposal(
                 content=row["content"],
                 proposer=row["proposer"],
                 confidence=row["confidence"],
                 evidence=[EvidenceItem(e["type"], e["value"]) for e in ev_rows],
                 metadata=json.loads(row["metadata"] or "{}"),
+                status=row["status"],
             )
 
     def list_proposals(self) -> List[MemoryProposal]:
@@ -279,9 +263,7 @@ class SQLiteContextStore:
             rows = conn.execute("SELECT * FROM memory_proposals ORDER BY id").fetchall()
             result = []
             for row in rows:
-                ev_rows = conn.execute(
-                    "SELECT type, value FROM evidence WHERE proposal_id=?", (row["id"],)
-                ).fetchall()
+                ev_rows = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (row["id"],)).fetchall()
                 result.append(
                     MemoryProposal(
                         content=row["content"],
@@ -289,6 +271,7 @@ class SQLiteContextStore:
                         confidence=row["confidence"],
                         evidence=[EvidenceItem(e["type"], e["value"]) for e in ev_rows],
                         metadata=json.loads(row["metadata"] or "{}"),
+                        status=row["status"],
                     )
                 )
             return result
@@ -296,11 +279,28 @@ class SQLiteContextStore:
     # ─── Governance ──────────────────────────────────────────────────────
 
     def cast_vote(self, proposal_id: int, vote: Vote) -> None:
-        now = time.time()
+        prop = self.get_proposal(proposal_id)
+        if not prop:
+            raise ValueError(f"Proposal {proposal_id} not found")
+        if prop.status in TERMINAL_STATUSES:
+            raise ValueError("Proposal already finalized; cannot vote")
+        if vote.decision not in VALID_DECISIONS:
+            raise ValueError(f"Invalid decision: {vote.decision}")
         with self._conn() as conn:
+            # Check if agent already voted
+            existing = conn.execute(
+                "SELECT id FROM votes WHERE proposal_id=? AND agent=?",
+                (proposal_id, vote.agent),
+            ).fetchone()
+            if existing:
+                raise ValueError(f"Agent {vote.agent} has already voted on this proposal")
             conn.execute(
                 "INSERT INTO votes (proposal_id, agent, decision, reason, created_at) VALUES (?,?,?,?,?)",
-                (proposal_id, vote.agent, vote.decision, vote.reason, now),
+                (proposal_id, vote.agent, vote.decision, vote.reason, time.time()),
+            )
+            # Ensure unique index exists (idempotent)
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_votes_proposal_agent ON votes (proposal_id, agent)",
             )
 
     def get_votes(self, proposal_id: int) -> List[Vote]:
@@ -314,117 +314,107 @@ class SQLiteContextStore:
     # ─── Decision + Promotion ────────────────────────────────────────────
 
     def finalize_verdict(self, proposal_id: int) -> KnowledgeRecord:
+        prop = self.get_proposal(proposal_id)
+        if not prop:
+            raise ValueError(f"Proposal {proposal_id} not found")
+        if prop.status in TERMINAL_STATUSES:
+            # Idempotent: already finalized
+            with self._conn() as conn:
+                kr = conn.execute(
+                    "SELECT * FROM knowledge_records WHERE proposal_id=?", (proposal_id,)
+                ).fetchone()
+            if kr:
+                return KnowledgeRecord(
+                    id=kr["id"], proposal_id=kr["proposal_id"], content=kr["content"], proposer=kr["proposer"],
+                    verdict=kr["verdict"], quorum=kr["quorum"], entry_hash=kr["entry_hash"], prev_hash=kr["prev_hash"],
+                    relevance_weight=kr["relevance_weight"], last_accessed=kr["last_accessed"], created_at=kr["created_at"],
+                )
+            raise ValueError("Finalized proposal has no shared knowledge record")
+
+        votes = self.get_votes(proposal_id)
+        approve_count = sum(1 for v in votes if v.decision == "APPROVE")
+        total = len(votes)
+        if total == 0:
+            verdict = "REVIEW"
+        elif approve_count > total / 2:
+            verdict = "APPROVE"
+        else:
+            verdict = "REJECT"
+
         now = time.time()
         with self._conn() as conn:
-            prop = conn.execute(
-                "SELECT * FROM memory_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
-            if not prop:
-                raise ValueError(f"Proposal {proposal_id} not found")
+            # Persist decision status on proposal (terminal state)
+            conn.execute("UPDATE memory_proposals SET status=? WHERE id=?", (verdict, proposal_id))
 
-            votes = self.get_votes(proposal_id)
-            approve_count = sum(1 for v in votes if v.decision == "APPROVE")
-            total = len(votes)
-            if total == 0:
-                verdict = "REVIEW"
-            elif approve_count > total / 2:
-                verdict = "APPROVE"
-            else:
-                verdict = "REJECT"
-
-            conn.execute(
-                "UPDATE memory_proposals SET status=? WHERE id=?",
-                (verdict, proposal_id),
-            )
-
-            entry_hash = ""
-            prev_hash = self._get_last_hash(conn, "knowledge_records")
-
-            ev_list = conn.execute(
-                "SELECT type, value FROM evidence WHERE proposal_id=?",
-                (proposal_id,),
-            ).fetchall()
-            evidence_data = [{"type": e["type"], "value": e["value"]} for e in ev_list]
-            vote_data = [{"agent": v.agent, "decision": v.decision} for v in votes]
-
-            data = {
-                "proposal_id": proposal_id,
-                "content": prop["content"],
-                "proposer": prop["proposer"],
-                "verdict": verdict,
-                "evidence": evidence_data,
-                "votes": vote_data,
-            }
-            entry_hash = compute_hash(data, prev_hash)
-
-            conn.execute(
-                """INSERT INTO knowledge_records
-                   (proposal_id, content, proposer, verdict, quorum, entry_hash, prev_hash, last_accessed, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (
-                    proposal_id,
-                    prop["content"],
-                    prop["proposer"],
-                    verdict,
-                    f"{approve_count}/{total}",
-                    entry_hash,
-                    prev_hash,
-                    now,
-                    now,
-                ),
-            )
-            kr_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-
-            audit_data = {
-                "record_id": kr_id,
-                "action": "PERSIST",
-                "actor": "governance-agent",
-                "detail": f"Memory {verdict.lower()} with {approve_count}/{total} votes",
-            }
-            audit_hash = compute_hash(audit_data, self._get_last_hash(conn, "audit_chain"))
-            conn.execute(
-                "INSERT INTO audit_chain (record_id, action, actor, detail, entry_hash, prev_hash, created_at) VALUES (?,?,?,?,?,?,?)",
-                (kr_id, "PERSIST", "governance-agent", audit_data["detail"], audit_hash, self._get_last_hash(conn, "audit_chain"), now),
-            )
-
+            if verdict == "APPROVE":
+                prev_hash = self._get_last_hash(conn, "knowledge_records")
+                ev_list = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (proposal_id,)).fetchall()
+                evidence_data = [{"type": e["type"], "value": e["value"]} for e in ev_list]
+                vote_data = [{"agent": v.agent, "decision": v.decision, "reason": v.reason} for v in votes]
+                data = {
+                    "proposal_id": proposal_id,
+                    "content": prop.content,
+                    "proposer": prop.proposer,
+                    "confidence": prop.confidence,
+                    "status": "APPROVE",
+                    "verdict": verdict,
+                    "quorum": f"{approve_count}/{total}",
+                    "evidence": evidence_data,
+                    "votes": vote_data,
+                    "created_at": now,
+                }
+                entry_hash = compute_hash(data, prev_hash)
+                conn.execute(
+                    """INSERT INTO knowledge_records
+                       (proposal_id, content, proposer, verdict, quorum, entry_hash, prev_hash, relevance_weight, last_accessed, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (proposal_id, prop.content, prop.proposer, verdict, f"{approve_count}/{total}", entry_hash, prev_hash, 1.0, now, now),
+                )
+                kr_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                audit_data = {"record_id": kr_id, "action": "PERSIST", "actor": "governance-agent", "detail": f"Memory approved with {approve_count}/{total} votes"}
+                audit_hash = compute_hash(audit_data, self._get_last_hash(conn, "audit_chain"))
+                conn.execute(
+                    "INSERT INTO audit_chain (record_id, action, actor, detail, entry_hash, prev_hash, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (kr_id, "PERSIST", "governance-agent", audit_data["detail"], audit_hash, self._get_last_hash(conn, "audit_chain"), now),
+                )
+                return KnowledgeRecord(
+                    id=kr_id, proposal_id=proposal_id, content=prop.content, proposer=prop.proposer,
+                    verdict=verdict, quorum=f"{approve_count}/{total}", entry_hash=entry_hash, prev_hash=prev_hash,
+                    relevance_weight=1.0, last_accessed=now, created_at=now,
+                )
+            # REJECT / REVIEW: no shared memory record persisted; decision stored on proposal
             return KnowledgeRecord(
-                id=kr_id,
-                proposal_id=proposal_id,
-                content=prop["content"],
-                proposer=prop["proposer"],
-                verdict=verdict,
-                quorum=f"{approve_count}/{total}",
-                entry_hash=entry_hash,
-                prev_hash=prev_hash,
-                relevance_weight=1.0,
-                last_accessed=now,
-                created_at=now,
+                id=-1, proposal_id=proposal_id, content=prop.content, proposer=prop.proposer,
+                verdict=verdict, quorum=f"{approve_count}/{total}", entry_hash="", prev_hash="",
+                relevance_weight=0.0, last_accessed=now, created_at=now,
             )
 
     def promote_to_shared(self, record: KnowledgeRecord) -> int:
-        """In SQLite impl, finalize_verdict already persists. This is a no-op for API compatibility."""
+        # Shared memory write happens inside finalize_verdict for APPROVE.
+        # For non-approved records this is a no-op.
+        if record.verdict != "APPROVE":
+            return -1
         return record.id
 
     # ─── Shared memory ───────────────────────────────────────────────────
 
     def search_shared(self, query: str, limit: int = 10) -> List[KnowledgeRecord]:
+        q = escape_like(query)
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT * FROM knowledge_records WHERE content LIKE ? ORDER BY relevance_weight DESC LIMIT ?",
-                (f"%{query}%", limit),
+                "SELECT * FROM knowledge_records WHERE verdict='APPROVE' AND content LIKE ? ORDER BY relevance_weight DESC LIMIT ?",
+                (f"%{q}%", limit),
             ).fetchall()
             return [self._row_to_record(r) for r in rows]
 
     def get_record(self, record_id: int) -> Optional[KnowledgeRecord]:
         with self._conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM knowledge_records WHERE id=?", (record_id,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM knowledge_records WHERE id=?", (record_id,)).fetchone()
             return self._row_to_record(row) if row else None
 
     def list_shared(self) -> List[KnowledgeRecord]:
         with self._conn() as conn:
-            rows = conn.execute("SELECT * FROM knowledge_records ORDER BY id").fetchall()
+            rows = conn.execute("SELECT * FROM knowledge_records WHERE verdict='APPROVE' ORDER BY id").fetchall()
             return [self._row_to_record(r) for r in rows]
 
     # ─── Artifacts & Traces ──────────────────────────────────────────────
@@ -440,48 +430,40 @@ class SQLiteContextStore:
 
     def get_artifact(self, artifact_id: int) -> Optional[Dict]:
         with self._conn() as conn:
-            row = conn.execute(
-                "SELECT artifact_type, payload FROM artifacts WHERE id=?", (artifact_id,)
-            ).fetchone()
+            row = conn.execute("SELECT artifact_type, payload FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
             if not row:
                 return None
             return {"artifact_type": row["artifact_type"], "payload": json.loads(row["payload"])}
 
     def create_decision_trace(self, proposal_id: int) -> DecisionTrace:
         with self._conn() as conn:
+            prop = self.get_proposal(proposal_id)
+            if not prop:
+                raise ValueError(f"Proposal {proposal_id} not found")
             kr_row = conn.execute(
                 "SELECT * FROM knowledge_records WHERE proposal_id=?", (proposal_id,)
             ).fetchone()
-            if not kr_row:
+            if not kr_row or kr_row["verdict"] != "APPROVE":
                 return DecisionTrace(
                     proposal_id=proposal_id,
                     record_id=None,
-                    content="",
-                    proposer="",
-                    verdict="PENDING",
+                    content=prop.content,
+                    proposer=prop.proposer,
+                    verdict=prop.status,
                     quorum="0/0",
                     evidence=[],
                     votes=[],
                     entry_hash=None,
                     prev_hash=None,
-                    created_at=time.time(),
+                    created_at=prop.created_at,
                 )
-
-            prop_row = conn.execute(
-                "SELECT * FROM memory_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
-            ev_rows = conn.execute(
-                "SELECT type, value FROM evidence WHERE proposal_id=?", (proposal_id,)
-            ).fetchall()
-            vote_rows = conn.execute(
-                "SELECT agent, decision, reason FROM votes WHERE proposal_id=?", (proposal_id,)
-            ).fetchall()
-
+            ev_rows = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (proposal_id,)).fetchall()
+            vote_rows = conn.execute("SELECT agent, decision, reason FROM votes WHERE proposal_id=?", (proposal_id,)).fetchall()
             return DecisionTrace(
                 proposal_id=proposal_id,
                 record_id=kr_row["id"],
                 content=kr_row["content"],
-                proposer=prop_row["proposer"],
+                proposer=prop.proposer,
                 verdict=kr_row["verdict"],
                 quorum=kr_row["quorum"],
                 evidence=[EvidenceItem(e["type"], e["value"]) for e in ev_rows],
@@ -495,44 +477,30 @@ class SQLiteContextStore:
 
     def verify_chain(self) -> Dict[str, Any]:
         with self._conn() as conn:
-            records = conn.execute(
-                "SELECT * FROM knowledge_records ORDER BY id"
-            ).fetchall()
+            records = conn.execute("SELECT * FROM knowledge_records ORDER BY id").fetchall()
             if not records:
                 return {"status": "EMPTY", "message": "No knowledge records to verify."}
-
             prev_hash = "0" * 64
             for r in records:
                 if r["prev_hash"] != prev_hash:
-                    return {
-                        "status": "TAMPERING DETECTED",
-                        "broken_at": r["id"],
-                        "expected_prev": prev_hash,
-                        "found_prev": r["prev_hash"],
-                    }
-                # Recompute
-                ev = conn.execute(
-                    "SELECT type, value FROM evidence WHERE proposal_id=?", (r["proposal_id"],)
-                ).fetchall()
-                votes = conn.execute(
-                    "SELECT agent, decision FROM votes WHERE proposal_id=?", (r["proposal_id"],)
-                ).fetchall()
+                    return {"status": "TAMPERING DETECTED", "broken_at": r["id"], "expected_prev": prev_hash, "found_prev": r["prev_hash"]}
+                ev = conn.execute("SELECT type, value FROM evidence WHERE proposal_id=?", (r["proposal_id"],)).fetchall()
+                votes = conn.execute("SELECT agent, decision, reason FROM votes WHERE proposal_id=?", (r["proposal_id"],)).fetchall()
                 data = {
                     "proposal_id": r["proposal_id"],
                     "content": r["content"],
                     "proposer": r["proposer"],
+                    "confidence": self._get_proposal_confidence(conn, r["proposal_id"]),
+                    "status": self._get_proposal_status(conn, r["proposal_id"]),
                     "verdict": r["verdict"],
+                    "quorum": r["quorum"],
                     "evidence": [{"type": e["type"], "value": e["value"]} for e in ev],
-                    "votes": [{"agent": v["agent"], "decision": v["decision"]} for v in votes],
+                    "votes": [{"agent": v["agent"], "decision": v["decision"], "reason": v["reason"]} for v in votes],
+                    "created_at": r["created_at"],
                 }
                 recomputed = compute_hash(data, r["prev_hash"])
                 if recomputed != r["entry_hash"]:
-                    return {
-                        "status": "TAMPERING DETECTED",
-                        "broken_at": r["id"],
-                        "expected_hash": recomputed,
-                        "found_hash": r["entry_hash"],
-                    }
+                    return {"status": "TAMPERING DETECTED", "broken_at": r["id"], "expected_hash": recomputed, "found_hash": r["entry_hash"]}
                 prev_hash = r["entry_hash"]
             return {"status": "VERIFIED", "records_checked": len(records)}
 
@@ -541,9 +509,7 @@ class SQLiteContextStore:
     def apply_decay(self, half_life_hours: float = 24.0, threshold: float = 0.1) -> Dict[str, int]:
         now = time.time()
         with self._conn() as conn:
-            records = conn.execute(
-                "SELECT id, relevance_weight, last_accessed FROM knowledge_records"
-            ).fetchall()
+            records = conn.execute("SELECT id, relevance_weight, last_accessed FROM knowledge_records").fetchall()
             updated = 0
             archived = 0
             for r in records:
@@ -552,36 +518,34 @@ class SQLiteContextStore:
                 if new_weight < threshold:
                     new_weight = 0.0
                     archived += 1
-                conn.execute(
-                    "UPDATE knowledge_records SET relevance_weight=? WHERE id=?",
-                    (new_weight, r["id"]),
-                )
+                conn.execute("UPDATE knowledge_records SET relevance_weight=?, last_accessed=? WHERE id=?", (new_weight, now, r["id"]))
                 updated += 1
             return {"updated": updated, "archived": archived, "threshold": threshold}
 
     def access_record(self, record_id: int) -> float:
         now = time.time()
         with self._conn() as conn:
-            conn.execute(
-                "UPDATE knowledge_records SET last_accessed=?, relevance_weight=MIN(relevance_weight+0.1, 1.0) WHERE id=?",
-                (now, record_id),
-            )
-            row = conn.execute(
-                "SELECT relevance_weight FROM knowledge_records WHERE id=?", (record_id,)
-            ).fetchone()
+            conn.execute("UPDATE knowledge_records SET last_accessed=?, relevance_weight=MIN(relevance_weight+0.1, 1.0) WHERE id=?", (now, record_id))
+            row = conn.execute("SELECT relevance_weight FROM knowledge_records WHERE id=?", (record_id,)).fetchone()
             if not row:
                 raise ValueError(f"Record {record_id} not found")
             return row["relevance_weight"]
 
-    # ─── Internal helpers ────────────────────────────────────────────────
+    # ─── Helpers ─────────────────────────────────────────────────────────
 
-    def _get_last_hash(self, conn: sqlite3.Connection, table: str) -> str:
-        row = conn.execute(
-            f"SELECT entry_hash FROM {table} ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+    def _get_last_hash(self, conn, table: str) -> str:
+        row = conn.execute(f"SELECT entry_hash FROM {table} ORDER BY id DESC LIMIT 1").fetchone()
         return row["entry_hash"] if row else "0" * 64
 
-    def _row_to_record(self, row: sqlite3.Row) -> KnowledgeRecord:
+    def _get_proposal_confidence(self, conn, proposal_id: int) -> float:
+        row = conn.execute("SELECT confidence FROM memory_proposals WHERE id=?", (proposal_id,)).fetchone()
+        return float(row["confidence"]) if row else 0.0
+
+    def _get_proposal_status(self, conn, proposal_id: int) -> str:
+        row = conn.execute("SELECT status FROM memory_proposals WHERE id=?", (proposal_id,)).fetchone()
+        return row["status"] if row else "PROPOSED"
+
+    def _row_to_record(self, row) -> KnowledgeRecord:
         return KnowledgeRecord(
             id=row["id"],
             proposal_id=row["proposal_id"],

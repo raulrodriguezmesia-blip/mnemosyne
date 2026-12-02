@@ -2,12 +2,13 @@
 from __future__ import annotations
 import os
 import sys
+import html
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Body
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 
 from context_store import (
@@ -18,13 +19,12 @@ from context_store import (
     Vote as StoreVote,
     KnowledgeRecord,
     DecisionTrace,
+    VALID_DECISIONS,
 )
 
 # ─── Configuration ──────────────────────────────────────────────────────────
 DB_PATH = os.getenv("MNEMOSYNE_DB_PATH", "mnemosyne.db")
 USE_MEKO = os.getenv("MNEMOSYNE_USE_MEKO", "false").lower() == "true"
-
-app = FastAPI(title="Mnemosyne", version="0.2.0")
 
 # ─── Pydantic Models (API layer) ────────────────────────────────────────────
 
@@ -36,21 +36,30 @@ class EvidenceItem(BaseModel):
 class MemoryProposal(BaseModel):
     content: str
     proposer: str
-    confidence: float = 0.5
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     evidence: List[EvidenceItem] = []
 
 
 class Vote(BaseModel):
-    agent: str
-    decision: str
+    agent: str = Field(..., min_length=1)
+    decision: str = Field(..., pattern="^(APPROVE|REJECT)$")
     reason: str = ""
+
+
+class SearchRequest(BaseModel):
+    query: str
+    limit: int = Field(default=10, ge=1, le=100)
+
+
+class ArtifactRequest(BaseModel):
+    artifact_type: str
+    payload: dict
 
 
 # ─── Store Initialization ───────────────────────────────────────────────────
 
 def create_store() -> ContextStore:
     if USE_MEKO:
-        # TODO: Implement MekoContextStore when MCP access is available
         from context_store import MekoContextStore
         return MekoContextStore(
             mcp_endpoint=os.getenv("MEKO_MCP_ENDPOINT", ""),
@@ -63,9 +72,22 @@ def create_store() -> ContextStore:
 store: ContextStore = create_store()
 
 
-@app.on_event("startup")
-def startup():
+# ─── Lifespan ────────────────────────────────────────────────────────────────
+# @app.on_event("startup") is deprecated; use lifespan
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     store.init()
+    yield
+
+app = FastAPI(title="Mnemosyne", version="0.3.0", lifespan=lifespan)
+
+
+# ─── Helpers ────────────────────────────────────────────────────────────────
+
+def esc(s: str) -> str:
+    return html.escape(str(s))
 
 
 # ─── Health ──────────────────────────────────────────────────────────────────
@@ -111,8 +133,15 @@ def vote(proposal_id: int, v: Vote):
     prop = store.get_proposal(proposal_id)
     if not prop:
         raise HTTPException(404, "Proposal not found")
-    store_vote = StoreVote(agent=v.agent, decision=v.decision, reason=v.reason)
-    store.cast_vote(proposal_id, store_vote)
+    if prop.status in {"APPROVE", "REJECT", "REVIEW"}:
+        raise HTTPException(400, "Proposal already finalized; cannot vote")
+    if v.decision not in VALID_DECISIONS:
+        raise HTTPException(400, f"Invalid decision: {v.decision}")
+    try:
+        store_vote = StoreVote(agent=v.agent, decision=v.decision, reason=v.reason)
+        store.cast_vote(proposal_id, store_vote)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return {"status": "VOTED", "agent": v.agent, "decision": v.decision}
 
 
@@ -128,13 +157,10 @@ def get_votes(proposal_id: int):
 def verdict(proposal_id: int):
     try:
         record = store.finalize_verdict(proposal_id)
-        # In SQLite impl, finalize_verdict already persists to knowledge_records.
-        # For Meko, promote_to_shared would push to shared memory.
         store.promote_to_shared(record)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
-    # Build response from record
     trace = store.create_decision_trace(proposal_id)
     return {
         "proposal_id": proposal_id,
@@ -210,8 +236,8 @@ def get_knowledge(record_id: int):
 
 
 @app.post("/knowledge/search")
-def search_knowledge(query: str, limit: int = 10):
-    records = store.search_shared(query, limit)
+def search_knowledge(body: SearchRequest = Body(...)):
+    records = store.search_shared(body.query, body.limit)
     return [
         {
             "id": r.id,
@@ -245,9 +271,9 @@ def access_record(record_id: int):
 # ─── Artifacts ────────────────────────────────────────────────────────────────
 
 @app.post("/artifacts/{record_id}")
-def create_artifact(record_id: int, artifact_type: str, payload: dict):
-    artifact_id = store.store_artifact(record_id, artifact_type, payload)
-    return {"artifact_id": artifact_id, "record_id": record_id, "artifact_type": artifact_type}
+def create_artifact(record_id: int, body: ArtifactRequest = Body(...)):
+    artifact_id = store.store_artifact(record_id, body.artifact_type, body.payload)
+    return {"artifact_id": artifact_id, "record_id": record_id, "artifact_type": body.artifact_type}
 
 
 @app.get("/artifacts/{artifact_id}")
@@ -258,7 +284,7 @@ def get_artifact(artifact_id: int):
     return artifact
 
 
-# ─── Demo UI (unchanged HTML) ────────────────────────────────────────────────
+# ─── Demo UI (HTML with XSS-safe rendering) ────────────────────────────────
 
 DEMO_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -393,11 +419,15 @@ textarea{resize:vertical;min-height:48px}
     </div>
 
   </div>
-  <div class="footer">Mnemosyne v0.2.0 — <a href="https://mekodata.ai">Meko Context Engine</a></div>
+  <div class="footer">Mnemosyne v0.3.0 — <a href="https://mekodata.ai">Meko Context Engine</a></div>
 </div>
 
 <script>
 let lastProposalId = null;
+
+function esc(s) {
+  return s.replace(/&/g, "&").replace(/</g, "<").replace(/>/g, ">").replace(/"/g, "&#34;").replace(/'/g, "&#39;");
+}
 
 async function propose() {
   const content = document.getElementById('content').value;
@@ -417,9 +447,9 @@ async function runCouncil() {
   if (!pid) return alert('Create a proposal first');
   const res = await fetch('/council/' + pid, {method: 'POST'});
   const data = await res.json();
-  let html = '<div class="verdict ' + (data.decision === 'APPROVE' ? 'approve' : data.decision === 'REJECT' ? 'reject' : 'review') + '">' + data.decision + '</div>';
+  let html = '<div class="verdict ' + (data.decision === 'APPROVE' ? 'approve' : data.decision === 'REJECT' ? 'reject' : 'review') + '">' + esc(data.decision) + '</div>';
   data.votes.forEach(v => {
-    html += '<div class="vote-row"><span class="icon">' + (v.decision === 'APPROVE' ? '✅' : '❌') + '</span><span class="agent">' + v.agent + '</span><span class="decision ' + v.decision.toLowerCase() + '">' + v.decision + '</span><span class="reason">' + v.reason + '</span></div>';
+    html += '<div class="vote-row"><span class="icon">' + (v.decision === 'APPROVE' ? '✅' : '❌') + '</span><span class="agent">' + esc(v.agent) + '</span><span class="decision ' + v.decision.toLowerCase() + '">' + esc(v.decision) + '</span><span class="reason">' + esc(v.reason) + '</span></div>';
   });
   document.getElementById('vote-result').innerHTML = html;
 }
@@ -429,8 +459,8 @@ async function decide() {
   if (!pid) return alert('Create a proposal first');
   const res = await fetch('/verdict/' + pid, {method: 'POST'});
   const data = await res.json();
-  let html = '<div class="verdict ' + (data.verdict === 'APPROVE' ? 'approve' : data.verdict === 'REJECT' ? 'reject' : 'review') + '">' + data.verdict + '</div>';
-  html += '<div class="hash">Entry Hash: ' + (data.entry_hash || 'N/A') + '</div>';
+  let html = '<div class="verdict ' + (data.verdict === 'APPROVE' ? 'approve' : data.verdict === 'REJECT' ? 'reject' : 'review') + '">' + esc(data.verdict) + '</div>';
+  html += '<div class="hash">Entry Hash: ' + esc(data.entry_hash || 'N/A') + '</div>';
   document.getElementById('vote-result').innerHTML += html;
 }
 
@@ -439,10 +469,10 @@ async function explain() {
   if (!rid) return alert('Enter record ID');
   const res = await fetch('/explain/' + rid);
   const data = await res.json();
-  let html = '<div class="verdict ' + (data.verdict === 'APPROVE' ? 'approve' : data.verdict === 'REJECT' ? 'reject' : 'review') + '">' + data.verdict + '</div>';
-  html += '<div class="meta-grid"><span class="k">Proposer:</span><span class="v">' + data.proposer + '</span><span class="k">Quorum:</span><span class="v">' + data.quorum + '</span><span class="k">Hash:</span><span class="v">' + data.entry_hash + '</span></div>';
+  let html = '<div class="verdict ' + (data.verdict === 'APPROVE' ? 'approve' : data.verdict === 'REJECT' ? 'reject' : 'review') + '">' + esc(data.verdict) + '</div>';
+  html += '<div class="meta-grid"><span class="k">Proposer:</span><span class="v">' + esc(data.proposer) + '</span><span class="k">Quorum:</span><span class="v">' + esc(data.quorum) + '</span><span class="k">Hash:</span><span class="v">' + esc(data.entry_hash) + '</span></div>';
   html += '<div style="margin-top:12px"><strong>Evidence:</strong>';
-  data.evidence.forEach(e => { html += '<div class="vote-row"><span class="agent">' + e.type + '</span><span class="reason">' + e.value + '</span></div>'; });
+  data.evidence.forEach(e => { html += '<div class="vote-row"><span class="agent">' + esc(e.type) + '</span><span class="reason">' + esc(e.value) + '</span></div>'; });
   html += '</div>';
   document.getElementById('audit-result').innerHTML = html;
 }
@@ -450,7 +480,7 @@ async function explain() {
 async function verify() {
   const res = await fetch('/verify');
   const data = await res.json();
-  document.getElementById('audit-result').innerHTML = '<div class="verdict ' + (data.status === 'VERIFIED' ? 'approve' : 'reject') + '">' + data.status + '</div>' + JSON.stringify(data, null, 2);
+  document.getElementById('audit-result').innerHTML = '<div class="verdict ' + (data.status === 'VERIFIED' ? 'approve' : 'reject') + '">' + esc(data.status) + '</div>' + esc(JSON.stringify(data, null, 2));
 }
 
 async function decay() {
@@ -466,7 +496,7 @@ async function search() {
   const data = await res.json();
   let html = 'Found ' + data.length + ' records:';
   data.forEach(r => {
-    html += '<div class="vote-row"><span class="agent">' + r.content.substring(0, 50) + '...</span><span class="decision ' + r.verdict.toLowerCase() + '">' + r.verdict + '</span></div>';
+    html += '<div class="vote-row"><span class="agent">' + esc(r.content.substring(0, 50)) + '...</span><span class="decision ' + r.verdict.toLowerCase() + '">' + esc(r.verdict) + '</span></div>';
   });
   document.getElementById('search-result').innerHTML = html;
 }
